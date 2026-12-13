@@ -6,10 +6,13 @@
 - 공고 내용이 바뀌지 않았으면 파일을 다시 쓰지 않는다(불필요한 커밋 방지).
 
 사용: python fetch_grants.py [--out data/grants.json] [--full-detail]
+공식 API: 환경변수 BIZINFO_API_KEY 가 있으면 기업마당 정책정보 개방 API로 목록을 받고,
+         없거나 실패하면 웹 목록 수집으로 자동 전환한다. 키는 코드·로그·결과 파일에 남기지 않는다.
 필요 패키지: requests, beautifulsoup4
 """
 import argparse
 import json
+import os
 import re
 import sys
 import time
@@ -23,6 +26,9 @@ from bs4 import BeautifulSoup
 BASE = "https://www.bizinfo.go.kr"
 LIST_URL = BASE + "/sii/siia/selectSIIA200View.do"      # /web/lay1/bbs/S1T122C128/AS/74/list.do 의 이동 주소
 DETAIL_URL = BASE + "/sii/siia/selectSIIA200Detail.do"
+API_URL = BASE + "/uss/rss/bizinfoApi.do"   # 정책정보 개방 > 지원사업정보 API
+API_KEY = os.environ.get("BIZINFO_API_KEY", "").strip()   # GitHub Secrets 로만 주입
+API_PAGE = 100
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/130.0 Safari/537.36 grant-feed/1.0")
 PAGE_ROWS = 15
@@ -153,6 +159,90 @@ def parse_detail(html):
     }
 
 
+def _redact(text):
+    """오류 메시지에 URL(키 포함)이 섞여도 키는 가린다."""
+    text = str(text)
+    return text.replace(API_KEY, "***") if API_KEY else text
+
+
+def _pick(it, *names):
+    for n in names:
+        v = it.get(n)
+        if v not in (None, ""):
+            return str(v).strip()
+    return ""
+
+
+def api_rows():
+    """공식 API로 '접수중' 공고 목록. 형식이 예상과 다르면 예외 → 웹 수집으로 전환."""
+    rows, seen = [], set()
+    for page in range(1, 200):
+        try:
+            r = session.get(API_URL, params={"crtfcKey": API_KEY, "dataType": "json",
+                                             "pageUnit": API_PAGE, "pageIndex": page}, timeout=40)
+            r.raise_for_status()
+            data = r.json()
+        except Exception as e:
+            raise RuntimeError(f"API 요청 실패: {type(e).__name__}: {_redact(e)}") from None
+        if isinstance(data, dict) and data.get("reqErr"):
+            raise RuntimeError(f"API 거부: {data['reqErr']}")
+        raw = data.get("jsonArray", data) if isinstance(data, dict) else data
+        items = raw.get("item", raw) if isinstance(raw, dict) else raw
+        if isinstance(items, dict):
+            items = [items]
+        if not isinstance(items, list):
+            raise RuntimeError("API 응답 형식을 알 수 없습니다")
+        fresh = 0
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            url = _pick(it, "pblancUrl", "link")
+            pid = _pick(it, "pblancId", "seq")
+            m = re.search(r"pblancId=(\w+)", url)
+            if m:
+                pid = m.group(1)
+            title = _pick(it, "pblancNm", "title")
+            if not pid or not title or pid in seen:
+                continue
+            seen.add(pid)
+            fresh += 1
+            period = _pick(it, "reqstBeginEndDe", "reqstDt")
+            start, end, always = parse_period(period)
+            reg = _pick(it, "creatPnttm", "pubDate")[:10]
+            rows.append({
+                "id": pid, "title": title,
+                "field": _pick(it, "pldirSportRealmLclasCodeNm", "lcategory"),
+                "period_text": period, "start_date": start, "end_date": end, "always_open": always,
+                "ministry": _pick(it, "jrsdInsttNm", "author"),
+                "agency": _pick(it, "excInsttNm"),
+                "reg_date": reg, "views": 0,
+                "url": f"{DETAIL_URL}?pblancId={pid}",
+            })
+        print(f"api page {page}: {fresh} (total {len(rows)})", flush=True)
+        if fresh == 0 or len(items) < API_PAGE:
+            break
+        time.sleep(0.2)
+    if not rows:
+        raise RuntimeError("API에서 공고를 하나도 받지 못했습니다")
+    return rows
+
+
+def web_rows():
+    rows, seen = [], set()
+    for page in range(1, 300):
+        items = parse_list(get(LIST_URL, {"rows": PAGE_ROWS, "cpage": page, "schEndAt": "N"}))
+        fresh = [r for r in items if r["id"] not in seen]
+        if not fresh:
+            break
+        seen.update(r["id"] for r in fresh)
+        rows.extend(fresh)
+        print(f"list page {page}: {len(fresh)} (total {len(rows)})", flush=True)
+        if len(items) < PAGE_ROWS:
+            break
+        time.sleep(0.2)
+    return rows
+
+
 def load_previous(path):
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -170,19 +260,21 @@ def main():
     out = Path(args.out)
     prev, prev_doc = ({}, None) if args.full_detail else load_previous(out)
 
-    # 1) 목록 전체
-    rows, seen = [], set()
-    for page in range(1, 300):
-        items = parse_list(get(LIST_URL, {"rows": PAGE_ROWS, "cpage": page, "schEndAt": "N"}))
-        fresh = [r for r in items if r["id"] not in seen]
-        if not fresh:
-            break
-        seen.update(r["id"] for r in fresh)
-        rows.extend(fresh)
-        print(f"list page {page}: {len(fresh)} (total {len(rows)})", flush=True)
-        if len(items) < PAGE_ROWS:
-            break
-        time.sleep(0.2)
+    # 1) 목록 전체: 공식 API 우선, 실패하면 웹 목록
+    rows, list_source = [], "web"
+    if API_KEY:
+        try:
+            rows, list_source = api_rows(), "api"
+            # 웹 목록의 조회수는 API에 없을 수 있어 이전 값을 유지
+            for r in rows:
+                r["views"] = (prev.get(r["id"]) or {}).get("views", 0)
+        except Exception as e:
+            print(f"공식 API 실패 → 웹 목록 수집으로 전환: {_redact(e)}", file=sys.stderr)
+            rows = []
+    else:
+        print("BIZINFO_API_KEY 없음 → 웹 목록 수집", flush=True)
+    if not rows:
+        rows, list_source = web_rows(), "web"
     if not rows:
         print("목록을 하나도 읽지 못했습니다 — 기존 파일 유지", file=sys.stderr)
         sys.exit(1)
@@ -227,13 +319,18 @@ def main():
     doc = {
         "schema_version": SCHEMA_VERSION,
         "source": "기업마당 bizinfo.go.kr 지원사업 공고(접수중)",
+        "list_source": list_source,   # api(정책정보 개방 API) / web(웹 목록)
         "updated_at": datetime.now(KST).isoformat(timespec="seconds"),
         "total": len(grants),
         "grants": grants,
     }
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_suffix(".tmp")
-    tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=1), encoding="utf-8")
+    text = json.dumps(doc, ensure_ascii=False, indent=1)
+    if API_KEY and API_KEY in text:      # 만에 하나라도 키가 결과물에 섞이면 저장하지 않음
+        print("결과에 인증키가 포함되어 저장을 중단합니다", file=sys.stderr)
+        sys.exit(1)
+    tmp.write_text(text, encoding="utf-8")
     tmp.replace(out)
     print(f"saved {out} · {len(grants)}건 · {doc['updated_at']}")
 

@@ -33,6 +33,10 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Fetch grants from bizinfo.go.kr
+        env:
+          # 저장소 Settings > Secrets and variables > Actions 에 등록한 인증키 (코드에는 없음)
+          # 등록 전이거나 API가 실패하면 스크립트가 웹 목록 수집으로 자동 전환
+          BIZINFO_API_KEY: ${{ secrets.BIZINFO_API_KEY }}
         run: |
           if [ "${{ inputs.full_detail }}" = "true" ]; then
             python fetch_grants.py --full-detail
