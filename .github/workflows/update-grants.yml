@@ -34,9 +34,9 @@ jobs:
 
       - name: Fetch grants from bizinfo.go.kr
         env:
-          # 저장소 Settings > Secrets and variables > Actions 에 등록한 인증키 (코드에는 없음)
-          # 등록 전이거나 API가 실패하면 스크립트가 웹 목록 수집으로 자동 전환
-          BIZINFO_API_KEY: ${{ secrets.BIZINFO_API_KEY }}
+          # 공공데이터포털(15157820) 인증키: Settings > Secrets and variables > Actions 에만 저장 (코드에는 없음)
+          # 등록 전이거나 API가 실패하면 스크립트가 기업마당 웹 수집으로 자동 전환
+          DATA_GO_KR_API_KEY: ${{ secrets.DATA_GO_KR_API_KEY }}
         run: |
           if [ "${{ inputs.full_detail }}" = "true" ]; then
             python fetch_grants.py --full-detail

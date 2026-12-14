@@ -6,8 +6,9 @@
 - 공고 내용이 바뀌지 않았으면 파일을 다시 쓰지 않는다(불필요한 커밋 방지).
 
 사용: python fetch_grants.py [--out data/grants.json] [--full-detail]
-공식 API: 환경변수 BIZINFO_API_KEY 가 있으면 기업마당 정책정보 개방 API로 목록을 받고,
-         없거나 실패하면 웹 목록 수집으로 자동 전환한다. 키는 코드·로그·결과 파일에 남기지 않는다.
+공식 API: 환경변수 DATA_GO_KR_API_KEY 가 있으면 공공데이터포털
+         '중소벤처기업부_중소기업 지원사업 공고 조회 서비스'(15157820)로 목록과 상세를 한 번에 받고,
+         없거나 실패하면 기업마당 웹 수집으로 자동 전환한다. 키는 코드·로그·결과 파일에 남기지 않는다.
 필요 패키지: requests, beautifulsoup4
 """
 import argparse
@@ -26,8 +27,12 @@ from bs4 import BeautifulSoup
 BASE = "https://www.bizinfo.go.kr"
 LIST_URL = BASE + "/sii/siia/selectSIIA200View.do"      # /web/lay1/bbs/S1T122C128/AS/74/list.do 의 이동 주소
 DETAIL_URL = BASE + "/sii/siia/selectSIIA200Detail.do"
-API_URL = BASE + "/uss/rss/bizinfoApi.do"   # 정책정보 개방 > 지원사업정보 API
-API_KEY = os.environ.get("BIZINFO_API_KEY", "").strip()   # GitHub Secrets 로만 주입
+# 공공데이터포털 15157820 (공공저작물 제3유형: 출처표시·변경금지)
+API_URL = "https://apis.data.go.kr/1421000/bizinfo/pblancBsnsService"
+API_KEY = os.environ.get("DATA_GO_KR_API_KEY", "").strip()   # GitHub Secrets 로만 주입
+if "%" in API_KEY:                 # 'Encoding 키'를 넣었어도 동작하도록 한 번 풀어 둔다
+    from urllib.parse import unquote
+    API_KEY = unquote(API_KEY)
 API_PAGE = 100
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/130.0 Safari/537.36 grant-feed/1.0")
@@ -54,7 +59,8 @@ def get(url, params=None, tries=4):
 
 
 def parse_period(text):
-    dates = re.findall(r"(\d{4})[.\-/]\s*(\d{1,2})[.\-/]\s*(\d{1,2})", text or "")
+    dates = re.findall(r"(\d{4})[.\-/]\s*(\d{1,2})[.\-/]\s*(\d{1,2})|(?<!\d)(20\d{2})(\d{2})(\d{2})(?!\d)", text or "")
+    dates = [(a or d, b or e, c or f) for a, b, c, d, e, f in dates]
     fmt = [f"{y}-{int(m):02d}-{int(d):02d}" for y, m, d in dates]
     start = fmt[0] if fmt else None
     end = fmt[1] if len(fmt) > 1 else None
@@ -173,53 +179,109 @@ def _pick(it, *names):
     return ""
 
 
+def _text(v):
+    v = (v or "").strip()
+    if "<" in v and ">" in v:
+        v = html_to_text(BeautifulSoup(v, "html.parser"))
+    return v
+
+
+def _split(v):
+    return [x.strip() for x in re.split(r"[@|]", v or "") if x.strip()]
+
+
+def _files(it):
+    files = []
+    for path_key, name_key in (("flpthNm", "fileNm"), ("printFlpthNm", "printFileNm")):
+        paths, names = _split(it.get(path_key)), _split(it.get(name_key))
+        for i, name in enumerate(names):
+            path = paths[i] if i < len(paths) else ""
+            url = path if path.startswith("http") else (BASE + path if path.startswith("/") else "")
+            if "downloadToken" in url or "fileDown" in url:   # 시간 제한 링크는 저장하지 않음
+                url = ""
+            if not any(f["name"] == name for f in files):
+                files.append({"name": name, "url": url})
+    return files
+
+
 def api_rows():
-    """공식 API로 '접수중' 공고 목록. 형식이 예상과 다르면 예외 → 웹 수집으로 전환."""
-    rows, seen = [], set()
+    """공공데이터포털 API로 '접수중' 공고 목록+상세. 형식이 예상과 다르면 예외 → 웹 수집으로 전환."""
+    rows, seen, total = [], set(), None
+    today = datetime.now(KST).strftime("%Y-%m-%d")
     for page in range(1, 200):
         try:
-            r = session.get(API_URL, params={"crtfcKey": API_KEY, "dataType": "json",
-                                             "pageUnit": API_PAGE, "pageIndex": page}, timeout=40)
-            r.raise_for_status()
-            data = r.json()
+            r = session.get(API_URL, params={"serviceKey": API_KEY, "dataType": "json", "type": "json",
+                                             "numOfRows": API_PAGE, "pageNo": page}, timeout=40)
+            try:
+                data = r.json()
+            except ValueError:
+                r.raise_for_status()
+                raise
+        except ValueError:
+            raise RuntimeError("API가 JSON이 아닌 응답을 보냈습니다 (키 미승인·서버 오류 가능)") from None
         except Exception as e:
             raise RuntimeError(f"API 요청 실패: {type(e).__name__}: {_redact(e)}") from None
-        if isinstance(data, dict) and data.get("reqErr"):
-            raise RuntimeError(f"API 거부: {data['reqErr']}")
-        raw = data.get("jsonArray", data) if isinstance(data, dict) else data
-        items = raw.get("item", raw) if isinstance(raw, dict) else raw
+        err = (data.get("OpenAPI_ServiceResponse") or {}).get("cmmMsgHeader") if isinstance(data, dict) else None
+        if err:
+            raise RuntimeError(f"API 거부: {err.get('returnAuthMsg') or err.get('errMsg')} (코드 {err.get('returnReasonCode')})")
+        if r.status_code >= 400:
+            raise RuntimeError(f"API 요청 실패: HTTP {r.status_code}")
+        resp = data.get("response", data) if isinstance(data, dict) else {}
+        header, body = resp.get("header") or {}, resp.get("body") or {}
+        if header.get("resultCode") not in (None, "00", "0", "000"):
+            raise RuntimeError(f"API 오류: {header.get('resultCode')} {header.get('resultMsg')}")
+        items = body.get("items") or []
+        if isinstance(items, dict):
+            items = items.get("item") or []
         if isinstance(items, dict):
             items = [items]
         if not isinstance(items, list):
             raise RuntimeError("API 응답 형식을 알 수 없습니다")
+        if total is None:
+            try:
+                total = int(body.get("totalCount"))
+            except (TypeError, ValueError):
+                total = None
         fresh = 0
         for it in items:
             if not isinstance(it, dict):
                 continue
-            url = _pick(it, "pblancUrl", "link")
-            pid = _pick(it, "pblancId", "seq")
-            m = re.search(r"pblancId=(\w+)", url)
-            if m:
-                pid = m.group(1)
-            title = _pick(it, "pblancNm", "title")
+            pid = _pick(it, "pblancId")
+            m = re.search(r"pblancId=(\w+)", _pick(it, "pblancUrl"))
+            pid = pid or (m.group(1) if m else "")
+            title = _pick(it, "pblancNm")
             if not pid or not title or pid in seen:
                 continue
             seen.add(pid)
             fresh += 1
-            period = _pick(it, "reqstBeginEndDe", "reqstDt")
+            period = _pick(it, "reqstBeginEndDe")
             start, end, always = parse_period(period)
-            reg = _pick(it, "creatPnttm", "pubDate")[:10]
+            if end and end < today:          # 혹시 마감 공고가 섞여 오면 제외
+                continue
+            views = re.sub(r"\D", "", _pick(it, "inqireCo"))
+            apply_url = _pick(it, "rceptEngnHmpgUrl")
             rows.append({
                 "id": pid, "title": title,
-                "field": _pick(it, "pldirSportRealmLclasCodeNm", "lcategory"),
+                "field": _pick(it, "pldirSportRealmLclasCodeNm"),
                 "period_text": period, "start_date": start, "end_date": end, "always_open": always,
-                "ministry": _pick(it, "jrsdInsttNm", "author"),
+                "ministry": _pick(it, "jrsdInsttNm"),
                 "agency": _pick(it, "excInsttNm"),
-                "reg_date": reg, "views": 0,
+                "reg_date": _pick(it, "creatPnttm")[:10],
+                "views": int(views) if views else 0,
                 "url": f"{DETAIL_URL}?pblancId={pid}",
+                "target": _text(_pick(it, "trgetNm")),
+                "_detail": {
+                    "overview": _text(_pick(it, "bsnsSumryCn")),
+                    "apply_method": _text(_pick(it, "reqstMthPapersCn")),
+                    "apply_url": apply_url if apply_url.startswith("http") else "",
+                    "contact": _text(_pick(it, "refrncNm")),
+                    "hashtags": list(dict.fromkeys(h.strip().lstrip("#") for h in re.split(r"[,#]", _pick(it, "hashtags")) if h.strip().lstrip("#"))),
+                    "files": _files(it),
+                    "detail_ok": True,
+                },
             })
-        print(f"api page {page}: {fresh} (total {len(rows)})", flush=True)
-        if fresh == 0 or len(items) < API_PAGE:
+        print(f"api page {page}: {fresh} (total {len(rows)}" + (f" / {total})" if total else ")"), flush=True)
+        if fresh == 0 or len(items) < API_PAGE or (total and len(seen) >= total):
             break
         time.sleep(0.2)
     if not rows:
@@ -265,14 +327,11 @@ def main():
     if API_KEY:
         try:
             rows, list_source = api_rows(), "api"
-            # 웹 목록의 조회수는 API에 없을 수 있어 이전 값을 유지
-            for r in rows:
-                r["views"] = (prev.get(r["id"]) or {}).get("views", 0)
         except Exception as e:
             print(f"공식 API 실패 → 웹 목록 수집으로 전환: {_redact(e)}", file=sys.stderr)
             rows = []
     else:
-        print("BIZINFO_API_KEY 없음 → 웹 목록 수집", flush=True)
+        print("DATA_GO_KR_API_KEY 없음 → 웹 목록 수집", flush=True)
     if not rows:
         rows, list_source = web_rows(), "web"
     if not rows:
@@ -280,9 +339,9 @@ def main():
         sys.exit(1)
 
     # 2) 상세 (새 공고만)
-    need = [r for r in rows if not (prev.get(r["id"]) or {}).get("detail_ok")]
-    print(f"detail: {len(need)} new / {len(rows)} total", flush=True)
-    details = {}
+    details = {r["id"]: r.pop("_detail") for r in rows if "_detail" in r}   # API는 상세까지 포함
+    need = [r for r in rows if r["id"] not in details and not (prev.get(r["id"]) or {}).get("detail_ok")]
+    print(f"detail: {len(need)} to fetch / {len(rows)} total", flush=True)
 
     def job(r):
         try:
@@ -304,6 +363,7 @@ def main():
         d = details.get(r["id"]) or {k: old.get(k) for k in detail_keys if k in old}
         g = {**r, **{k: d.get(k, "" if k not in ("hashtags", "files") else []) for k in detail_keys}}
         g["detail_ok"] = bool(d.get("detail_ok"))
+        g["target"] = r.get("target") or old.get("target", "")
         g["first_seen"] = old.get("first_seen") or datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S")
         grants.append(g)
 
@@ -319,7 +379,8 @@ def main():
     doc = {
         "schema_version": SCHEMA_VERSION,
         "source": "기업마당 bizinfo.go.kr 지원사업 공고(접수중)",
-        "list_source": list_source,   # api(정책정보 개방 API) / web(웹 목록)
+        "list_source": list_source,   # api(공공데이터포털 15157820) / web(기업마당 웹 목록)
+        "license": "공공데이터포털 '중소벤처기업부_중소기업 지원사업 공고 조회 서비스' · 공공누리 제3유형(출처표시·변경금지)",
         "updated_at": datetime.now(KST).isoformat(timespec="seconds"),
         "total": len(grants),
         "grants": grants,
