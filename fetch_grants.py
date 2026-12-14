@@ -208,6 +208,7 @@ def api_rows():
     """공공데이터포털 API로 '접수중' 공고 목록+상세. 형식이 예상과 다르면 예외 → 웹 수집으로 전환."""
     rows, seen, total = [], set(), None
     today = datetime.now(KST).strftime("%Y-%m-%d")
+    logged = False
     for page in range(1, 200):
         try:
             r = session.get(API_URL, params={"serviceKey": API_KEY, "dataType": "json", "type": "json",
@@ -258,6 +259,9 @@ def api_rows():
             start, end, always = parse_period(period)
             if end and end < today:          # 혹시 마감 공고가 섞여 오면 제외
                 continue
+            if not logged and _pick(it, "flpthNm"):
+                print(f"  (참고) API 파일경로 형식: {_pick(it, 'flpthNm')[:90]}", flush=True)
+                logged = True
             views = re.sub(r"\D", "", _pick(it, "inqireCo"))
             apply_url = _pick(it, "rceptEngnHmpgUrl")
             rows.append({
@@ -340,6 +344,17 @@ def main():
 
     # 2) 상세 (새 공고만)
     details = {r["id"]: r.pop("_detail") for r in rows if "_detail" in r}   # API는 상세까지 포함
+    need_files = []
+    for pid, d in details.items():
+        old = prev.get(pid) or {}
+        old_urls = {f["name"]: f["url"] for f in old.get("files", []) if f.get("url")}
+        if not d["files"] or any(f["url"] for f in d["files"]):
+            d["files_checked"] = True
+        elif old_urls or old.get("files_checked"):
+            d["files"] = [{**f, "url": old_urls.get(f["name"], "")} for f in d["files"]]
+            d["files_checked"] = True
+        else:
+            need_files.append(pid)      # 한 번도 웹에서 링크를 확인하지 않은 공고
     need = [r for r in rows if r["id"] not in details and not (prev.get(r["id"]) or {}).get("detail_ok")]
     print(f"detail: {len(need)} to fetch / {len(rows)} total", flush=True)
 
@@ -347,6 +362,7 @@ def main():
         try:
             d = parse_detail(get(DETAIL_URL, {"pblancId": r["id"]}))
             d["detail_ok"] = True
+            d["files_checked"] = True
         except Exception as e:
             print(f"  detail fail {r['id']}: {e}", file=sys.stderr)
             d = {"detail_ok": False}
@@ -356,13 +372,28 @@ def main():
     with ThreadPoolExecutor(max_workers=args.workers) as ex:
         list(ex.map(job, need))
 
+    def file_job(pid):   # API 공고 중 새로 들어온 것만 첨부 링크 보충
+        try:
+            web_files = {f["name"]: f["url"] for f in parse_detail(get(DETAIL_URL, {"pblancId": pid}))["files"] if f["url"]}
+            details[pid]["files"] = [{**f, "url": web_files.get(f["name"], "")} for f in details[pid]["files"]]
+            details[pid]["files_checked"] = True
+        except Exception as e:
+            print(f"  file link fail {pid}: {type(e).__name__}", file=sys.stderr)
+        time.sleep(0.15)
+
+    if need_files:
+        print(f"file links: {len(need_files)} new notices", flush=True)
+        with ThreadPoolExecutor(max_workers=args.workers) as ex:
+            list(ex.map(file_job, need_files))
+
     grants = []
-    detail_keys = ("overview", "apply_method", "apply_url", "contact", "hashtags", "files", "detail_ok")
+    detail_keys = ("overview", "apply_method", "apply_url", "contact", "hashtags", "files", "detail_ok", "files_checked")
     for r in rows:
         old = prev.get(r["id"]) or {}
         d = details.get(r["id"]) or {k: old.get(k) for k in detail_keys if k in old}
         g = {**r, **{k: d.get(k, "" if k not in ("hashtags", "files") else []) for k in detail_keys}}
         g["detail_ok"] = bool(d.get("detail_ok"))
+        g["files_checked"] = bool(d.get("files_checked") or (g["detail_ok"] and list_source == "web"))
         g["target"] = r.get("target") or old.get("target", "")
         g["first_seen"] = old.get("first_seen") or datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S")
         grants.append(g)
